@@ -556,6 +556,93 @@ list_backups() {
   fi
 }
 
+# ── Anthropic API ─────────────────────────────────────────────────────────────
+# Direct HTTP calls to the Anthropic Messages API, replacing claude -p
+# which cannot run inside an active Claude Code session (nesting blocked).
+
+anthropic_api_call() {
+  # ABOUTME: Calls the Anthropic Messages API via curl.
+  # ABOUTME: Returns the text content from the first content block.
+  local model="$1"
+  local max_tokens="$2"
+  local prompt_file="$3"
+  local system_prompt="${4:-}"
+
+  if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+    log_error "ANTHROPIC_API_KEY not set. Cannot call Anthropic API."
+    return 1
+  fi
+
+  if [ ! -f "$prompt_file" ]; then
+    log_error "Prompt file not found: $prompt_file"
+    return 1
+  fi
+
+  local prompt_content
+  prompt_content=$(cat "$prompt_file")
+
+  # Build the JSON request body
+  local request_body_file
+  request_body_file=$(brain_mktemp)
+
+  if [ -n "$system_prompt" ]; then
+    jq -n \
+      --arg model "$model" \
+      --argjson max_tokens "$max_tokens" \
+      --arg system "$system_prompt" \
+      --arg user_msg "$prompt_content" \
+      '{
+        model: $model,
+        max_tokens: $max_tokens,
+        system: $system,
+        messages: [{ role: "user", content: $user_msg }]
+      }' > "$request_body_file"
+  else
+    jq -n \
+      --arg model "$model" \
+      --argjson max_tokens "$max_tokens" \
+      --arg user_msg "$prompt_content" \
+      '{
+        model: $model,
+        max_tokens: $max_tokens,
+        messages: [{ role: "user", content: $user_msg }]
+      }' > "$request_body_file"
+  fi
+
+  local response_file
+  response_file=$(brain_mktemp)
+  local http_code
+
+  http_code=$(curl -s -w "%{http_code}" -o "$response_file" \
+    --max-time 120 \
+    -X POST "https://api.anthropic.com/v1/messages" \
+    -H "content-type: application/json" \
+    -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+    -H "anthropic-version: 2023-06-01" \
+    -d @"$request_body_file" 2>/dev/null) || {
+    log_error "curl request to Anthropic API failed (network error or timeout)."
+    return 1
+  }
+
+  if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+    local error_msg
+    error_msg=$(jq -r '.error.message // "Unknown error"' "$response_file" 2>/dev/null || echo "HTTP $http_code")
+    log_error "Anthropic API returned HTTP $http_code: $error_msg"
+    return 1
+  fi
+
+  # Extract text from the first content block
+  local text_content
+  text_content=$(jq -r '.content[0].text // empty' "$response_file")
+
+  if [ -z "$text_content" ]; then
+    log_error "Anthropic API returned empty content."
+    return 1
+  fi
+
+  echo "$text_content"
+}
+
 # ── Path Encoding/Decoding ─────────────────────────────────────────────────────
 # Claude Code encodes project paths: /home/user/my-project → -home-user-my--project
 # Hyphens in names are doubled: my-project → my--project

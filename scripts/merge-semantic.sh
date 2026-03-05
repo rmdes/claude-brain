@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# merge-semantic.sh — LLM-powered semantic merge for unstructured brain data
-# Uses claude -p with structured output for intelligent deduplication and conflict resolution
-# Supports N-way merge: all machine snapshots merged in a single prompt
+# ABOUTME: LLM-powered semantic merge for unstructured brain data.
+# ABOUTME: Uses Anthropic Messages API for intelligent deduplication and conflict resolution (N-way merge).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
@@ -12,17 +11,16 @@ shift
 SNAPSHOTS=("$@")
 
 CONFIDENCE_THRESHOLD=0.8
-MAX_BUDGET="0.50"
+MERGE_MODEL="claude-sonnet-4-20250514"
 
 # Load defaults
 if [ -f "$DEFAULTS_FILE" ]; then
   CONFIDENCE_THRESHOLD=$(jq -r '.merge_confidence_threshold // 0.8' "$DEFAULTS_FILE")
-  MAX_BUDGET=$(jq -r '.max_budget_usd // 0.50' "$DEFAULTS_FILE")
+  MERGE_MODEL=$(jq -r '.merge_model // "claude-sonnet-4-20250514"' "$DEFAULTS_FILE")
 fi
 
-if ! command -v claude &>/dev/null; then
-  log_warn "claude CLI not found. Skipping semantic merge."
-  exit 0
+if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  log_warn "ANTHROPIC_API_KEY not set. Skipping semantic merge (will use concatenation fallback)."
 fi
 
 # ── Extract content to merge ───────────────────────────────────────────────────
@@ -111,87 +109,85 @@ sed "s|{{MACHINE_LIST}}|${machine_list}|g" "${PLUGIN_ROOT}/templates/merge-promp
 echo "$claude_md_sections" >> "$PROMPT_FILE"
 echo "$memory_sections" >> "$PROMPT_FILE"
 
-# ── JSON Schema for structured output ──────────────────────────────────────────
-SCHEMA='{
-  "type": "object",
-  "properties": {
-    "merged_claude_md": {
-      "type": "string",
-      "description": "The merged CLAUDE.md content"
-    },
-    "merged_memory_entries": {
-      "type": "object",
-      "description": "Merged memory organized by project name, each containing a MEMORY.md string",
-      "additionalProperties": {
-        "type": "string"
-      }
-    },
-    "conflicts": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "topic": { "type": "string" },
-          "machine_a_says": { "type": "string" },
-          "machine_b_says": { "type": "string" },
-          "suggestion": { "type": "string" },
-          "confidence": { "type": "number" }
-        },
-        "required": ["topic", "machine_a_says", "machine_b_says", "suggestion", "confidence"]
-      }
-    },
-    "deduped": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "List of entries that were duplicated and removed"
-    }
-  },
-  "required": ["merged_claude_md", "merged_memory_entries", "conflicts", "deduped"]
-}'
+# (JSON schema instructions are appended to the prompt file before the API call)
 
-# ── Call claude -p ─────────────────────────────────────────────────────────────
-log_info "Running semantic merge via claude..."
-
-RESULT=$(claude -p "$(cat "$PROMPT_FILE")" \
-  --output-format json \
-  --json-schema "$SCHEMA" \
-  --model sonnet \
-  --max-turns 1 \
-  --max-budget-usd "$MAX_BUDGET" \
-  2>/dev/null) || {
-  log_warn "claude -p failed. Falling back to concatenation merge."
-  # Fallback: use first snapshot as base, append others with markers
-  base_snapshot="${SNAPSHOTS[0]}"
+# ── Concatenation fallback (used when API key is missing or API call fails) ───
+do_concatenation_fallback() {
+  log_warn "Falling back to concatenation merge."
+  local base_snapshot="${SNAPSHOTS[0]}"
   cp "$base_snapshot" "$OUTPUT"
-  
-  # Collect unique CLAUDE.md content to append
+
+  local base_claude_md
   base_claude_md=$(jq -r '.declarative.claude_md.content // ""' "$base_snapshot")
-  fallback_claude_md="$base_claude_md"
-  
+  local fallback_claude_md="$base_claude_md"
+
   for snapshot_file in "${SNAPSHOTS[@]:1}"; do
-    machine_name=$(jq -r '.machine.name // "unknown"' "$snapshot_file")
-    claude_md_content=$(jq -r '.declarative.claude_md.content // ""' "$snapshot_file")
-    
-    if [ -n "$claude_md_content" ] && [ "$claude_md_content" != "$base_claude_md" ]; then
+    local mn
+    mn=$(jq -r '.machine.name // "unknown"' "$snapshot_file")
+    local cc
+    cc=$(jq -r '.declarative.claude_md.content // ""' "$snapshot_file")
+
+    if [ -n "$cc" ] && [ "$cc" != "$base_claude_md" ]; then
       fallback_claude_md="${fallback_claude_md}
 
-<!-- === Unmerged content from ${machine_name} === -->
-${claude_md_content}"
+<!-- === Unmerged content from ${mn} === -->
+${cc}"
     fi
   done
-  
-  # Update output with concatenated content
+
+  local tmp
   tmp=$(brain_mktemp)
   jq --arg content "$fallback_claude_md" \
     '.declarative.claude_md.content = $content' "$OUTPUT" > "$tmp" && mv "$tmp" "$OUTPUT"
   exit 0
 }
 
+# ── Call Anthropic Messages API ───────────────────────────────────────────────
+if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+  do_concatenation_fallback
+fi
+
+# Append JSON schema instructions to the prompt (since we no longer use --json-schema)
+cat >> "$PROMPT_FILE" <<'SCHEMA_EOF'
+
+---
+IMPORTANT: You MUST respond with ONLY a valid JSON object matching this exact schema. No markdown fencing, no explanation — just raw JSON.
+
+{
+  "merged_claude_md": "string — the merged CLAUDE.md content",
+  "merged_memory_entries": { "project_name": "MEMORY.md content string", ... },
+  "conflicts": [
+    {
+      "topic": "string",
+      "machine_a_says": "string",
+      "machine_b_says": "string",
+      "suggestion": "string",
+      "confidence": 0.0
+    }
+  ],
+  "deduped": ["string — entries that were duplicated and removed"]
+}
+SCHEMA_EOF
+
+log_info "Running semantic merge via Anthropic API (model: ${MERGE_MODEL})..."
+
+RESULT=$(anthropic_api_call "$MERGE_MODEL" 8192 "$PROMPT_FILE") || {
+  do_concatenation_fallback
+}
+
 # ── Parse result and update brain ──────────────────────────────────────────────
-merged_claude_md=$(echo "$RESULT" | jq -r '.structured_output.merged_claude_md // empty')
-merged_memory=$(echo "$RESULT" | jq '.structured_output.merged_memory_entries // {}')
-conflicts=$(echo "$RESULT" | jq '.structured_output.conflicts // []')
-deduped=$(echo "$RESULT" | jq '.structured_output.deduped // []')
+# The API returns raw text. Strip any markdown code fences if present, then parse as JSON.
+RESULT_CLEAN=$(echo "$RESULT" | sed '/^```\(json\)\?$/d')
+
+if ! echo "$RESULT_CLEAN" | jq empty 2>/dev/null; then
+  log_warn "API returned invalid JSON. Falling back to concatenation."
+  do_concatenation_fallback
+fi
+
+merged_claude_md=$(echo "$RESULT_CLEAN" | jq -r '.merged_claude_md // empty')
+merged_memory=$(echo "$RESULT_CLEAN" | jq '.merged_memory_entries // {}')
+conflicts=$(echo "$RESULT_CLEAN" | jq '.conflicts // []')
+deduped=$(echo "$RESULT_CLEAN" | jq '.deduped // []')
 
 # Start with first snapshot as base, apply semantic merges
 cp "${SNAPSHOTS[0]}" "$OUTPUT"

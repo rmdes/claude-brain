@@ -72,7 +72,7 @@ Two commands. Zero daily effort. Works forever.
 - **Team sharing** — share skills, agents, and rules with teammates
 - **Auto-evolve** — promotes stable patterns from memory to durable config
 - **Security-first** — secrets stripped, env vars excluded, private repo enforced
-- **Dirt cheap** — ~$0.50-2.00/month typical usage via `claude -p`
+- **Dirt cheap** — ~$0.50-2.00/month typical usage via Anthropic API
 
 ## Quick Start
 
@@ -160,7 +160,7 @@ No central server. Git handles transport. Each machine merges on pull.
 
 **Merge strategy:**
 - **Structured data** (settings, keybindings, MCP) → deterministic JSON deep-merge (free)
-- **Unstructured data** (memory, CLAUDE.md) → LLM-powered semantic merge via `claude -p` (~$0.01-0.05)
+- **Unstructured data** (memory, CLAUDE.md) → LLM-powered semantic merge via Anthropic API (~$0.01-0.05)
 
 ## Security
 
@@ -200,8 +200,18 @@ See the full [Security Notice](#security-notice) below.
 
 - `git` — sync transport
 - `jq` — JSON processing (`apt install jq` / `brew install jq`)
-- `claude` CLI — semantic merge (already installed with Claude Code)
+- `curl` — HTTP calls to Anthropic API (pre-installed on most systems)
 - `age` — optional, for encryption
+
+### ANTHROPIC_API_KEY
+
+Semantic merge and auto-evolve require the `ANTHROPIC_API_KEY` environment variable to be set. This is used to call the Anthropic Messages API directly (not via `claude -p`, which cannot run inside an active Claude Code session).
+
+```bash
+export ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+Without it, semantic merge falls back to concatenation (functional but not intelligent), and `/brain-evolve` will exit with an error.
 
 ## Team Sharing
 
@@ -261,7 +271,7 @@ Trigger manually anytime with `/brain-evolve`.
 2. **Memory may contain sensitive context.** Review before initializing.
 3. **Git history is permanent.** Use `git-filter-repo` to purge if needed.
 4. **Auto-sync runs silently.** Backups created before each import.
-5. **Semantic merge uses Claude API.** Memory content is sent to `claude -p`.
+5. **Semantic merge uses Anthropic API.** Memory content is sent to the Anthropic Messages API.
 6. **Trust all machines in your network.** Imported skills execute with Claude's permissions.
 
 ## Contributing
